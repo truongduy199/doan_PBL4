@@ -336,7 +336,7 @@ static bool sendMjpegFrame(const char* frameId) {
         mjpegSocket.stop();
         if (!mjpegSocket.connect(cameraHost().c_str(), BACKEND_HTTP_PORT, 700)) return false;
         mjpegSocket.setNoDelay(true);
-        mjpegSocket.setTimeout(1);
+        mjpegSocket.setTimeout(2);
         String headers = String("POST /api/device/mjpeg HTTP/1.1\r\nHost: ") + cameraHost() + ":" + BACKEND_HTTP_PORT +
             "\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nX-Device-Key: " + DEVICE_API_KEY +
             "\r\nX-Device-Id: " + DEVICE_ID + "\r\nX-Camera-Id: " + CAMERA_ID +
@@ -483,10 +483,10 @@ static void networkTask(void*) {
             networkPhase = 3;
             WiFi.setSleep(false);
             esp_wifi_set_ps(WIFI_PS_NONE);
-            WiFi.setTxPower(WIFI_POWER_15dBm);
-            Serial.printf("[NET] Wi-Fi IP=%s tx_power=%d\n", WiFi.localIP().toString().c_str(), (int)WiFi.getTxPower());
+            WiFi.setTxPower(WIFI_POWER_19_5dBm);
+            if (Serial) Serial.printf("[NET] Wi-Fi IP=%s tx_power=%d\n", WiFi.localIP().toString().c_str(), (int)WiFi.getTxPower());
             resolveBackend();
-            Serial.printf("[NET] backend=%s\n", backendHost.c_str());
+            if (Serial) Serial.printf("[NET] backend=%s\n", backendHost.c_str());
         }
         wasConnected = wifi;
         networkPhase = 4;
