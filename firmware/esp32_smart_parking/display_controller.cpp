@@ -5,7 +5,8 @@
 #include <Wire.h>
 #if BOARD_ROLE == BOARD_ROLE_PLATE_CTRL
 #include <U8g2lib.h>
-static U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE);
+static U8G2_SH1106_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE);
+static constexpr uint8_t OLED_MARGIN_X = 2;
 static bool oledReady = false;
 static char lastAssignedSlot[12] = "--";
 static int backendAvailableSlots = -1;
@@ -30,10 +31,10 @@ static void renderRows(char rows[5][32]) {
     oled.clearBuffer();
     oled.setDrawColor(1);
     oled.setFont(u8g2_font_6x10_tf);
-    oled.drawStr(0, 10, rows[0]);
-    oled.drawHLine(0, 13, OLED_WIDTH);
+    oled.drawStr(OLED_MARGIN_X, 10, rows[0]);
+    oled.drawHLine(OLED_MARGIN_X, 13, OLED_WIDTH - (OLED_MARGIN_X * 2));
     const uint8_t y[] = {25, 37, 49, 62};
-    for (int i = 1; i < 5; ++i) oled.drawStr(0, y[i - 1], rows[i]);
+    for (int i = 1; i < 5; ++i) oled.drawStr(OLED_MARGIN_X, y[i - 1], rows[i]);
     oled.sendBuffer();
 }
 #endif
@@ -60,7 +61,7 @@ void initDisplay() {
     oled.setPowerSave(0);
     oled.setContrast(255);
     oledReady = true;
-    displayMessage("PBL4 CONTROL", "Starting...");
+    displayMessage("PBL4 Parking", "Starting...");
 #endif
 }
 
@@ -78,15 +79,18 @@ void displayMessage(const char* line1, const char* line2) {
 void updateOledDashboard(const char* gateInStateStr, const char* gateOutStateStr,
                          const char* assignedSlotStr, int availableSlotsCount) {
 #if BOARD_ROLE == BOARD_ROLE_PLATE_CTRL
-    if (assignedSlotStr && assignedSlotStr[0])
+    if (!gateInStateStr || strcmp(gateInStateStr, "Idle") == 0) {
+        strlcpy(lastAssignedSlot, "--", sizeof(lastAssignedSlot));
+    } else if (assignedSlotStr && assignedSlotStr[0]) {
         strlcpy(lastAssignedSlot, assignedSlotStr, sizeof(lastAssignedSlot));
+    }
     if (availableSlotsCount >= 0) {
         backendAvailableSlots = availableSlotsCount;
         lastAvailabilityMs = millis();
     }
     int available = millis() - lastAvailabilityMs <= 10000UL ? backendAvailableSlots : -1;
     char rows[5][32] = {};
-    snprintf(rows[0], sizeof(rows[0]), "PBL4 CONTROL");
+    snprintf(rows[0], sizeof(rows[0]), "PBL4 Parking");
     snprintf(rows[1], sizeof(rows[1]), "IN:%s OUT:%s", shortState(gateInStateStr), shortState(gateOutStateStr));
     snprintf(rows[2], sizeof(rows[2]), "A1:%s A2:%s", slotLabel(SLOT_IDX_A1), slotLabel(SLOT_IDX_A2));
     snprintf(rows[3], sizeof(rows[3]), "B1:%s B2:%s", slotLabel(SLOT_IDX_B1), slotLabel(SLOT_IDX_B2));

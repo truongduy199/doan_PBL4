@@ -399,7 +399,7 @@ export function ParkingFloorPlan({
           : slot && (admin || mine) && slot.plate_display
           ? `${slot.plate_display}${remainingMins !== null ? ` · còn ${remainingMins} phút` : ""}`
           : state === "AVAILABLE"
-          ? "Chọn để giữ chỗ 60 phút"
+          ? (admin ? "Ô trống · Sẵn sàng nhận xe" : canSelect ? "Chọn để giữ chỗ 60 phút" : "Ô trống")
           : state === "UNKNOWN_OR_FAULT"
           ? "Chờ dữ liệu cảm biến"
           : statusLabel(state);

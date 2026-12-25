@@ -91,13 +91,20 @@
 // Flip vertically only: flipping both axes left plate text horizontally mirrored.
 #define CAMERA_FLIP_VERTICAL           1
 #define CAMERA_FLIP_HORIZONTAL         0
-// Allocate buffers for stills first; live MJPEG remains VGA for smooth streaming.
+// Allocate buffers for stills first; plate-controller uses XGA AI + HVGA live
+// so captures finish in ~1-2s without stalling MJPEG or hitting 408/409 timeouts.
+#if (BOARD_ROLE == BOARD_ROLE_PLATE_CTRL)
+#define CAMERA_AI_FRAME_SIZE           FRAMESIZE_XGA
+#define CAMERA_LIVE_FRAME_SIZE         FRAMESIZE_HVGA
+#else
 #define CAMERA_AI_FRAME_SIZE           FRAMESIZE_UXGA
 #define CAMERA_LIVE_FRAME_SIZE         FRAMESIZE_VGA
-// Preview packets may be dropped; AI stills always use authenticated HTTP.
-#define CAMERA_UDP_PREVIEW             1
-#define CAMERA_LIVE_JPEG_QUALITY       24
-#define CAMERA_AI_JPEG_QUALITY         12
+#endif
+// Default to MJPEG over TCP (same as face-camera) for reliable preview on phone hotspots.
+// Set to 1 in config.local.h only if UDP 8001 preview is explicitly desired.
+#define CAMERA_UDP_PREVIEW             0
+#define CAMERA_LIVE_JPEG_QUALITY       28
+#define CAMERA_AI_JPEG_QUALITY         14
 
 // Private overrides (never commit this file). Board role may also be set with -D BOARD_ROLE=2.
 #if __has_include("config.local.h")

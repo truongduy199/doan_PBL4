@@ -203,11 +203,13 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   const [logSearch, setLogSearch] = useState<string>("");
   const [logTypeFilter, setLogTypeFilter] = useState<string>("");
 
-  // Live alerts & sound toggle
+  // Live alerts, sound & auto-open camera toggles
   const [soundAlertEnabled, setSoundAlertEnabled] = useState<boolean>(true);
+  const [autoOpenCameraEnabled, setAutoOpenCameraEnabled] = useState<boolean>(true);
   const [toasts, setToasts] = useState<LiveToastItem[]>([]);
   const seenAnomalyKeysRef = useRef<Set<string>>(new Set());
   const hasHydratedAlertsRef = useRef<boolean>(false);
+  const autoOpenedStreamIdRef = useRef<string | null>(null);
 
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [apiError, setApiError] = useState<string | null>(null);
@@ -242,9 +244,6 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!["overview", "cameras", "devices", "reviews"].includes(activeTab)) {
-      return;
-    }
     let active = true;
     let loading = false;
     const refresh = async () => {
@@ -255,7 +254,30 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     refresh();
     const timer = window.setInterval(refresh, 1000);
     return () => { active = false; window.clearInterval(timer); };
-  }, [activeTab, loadCameras]);
+  }, [loadCameras]);
+
+  // Auto-open Camera tab whenever IR IN/OUT triggers a live gate camera stream
+  useEffect(() => {
+    if (!cameraStream.active) {
+      autoOpenedStreamIdRef.current = null;
+      return;
+    }
+    if (cameraStream.preview || !cameraStream.stream_id) {
+      return;
+    }
+    if (autoOpenedStreamIdRef.current === cameraStream.stream_id) {
+      return;
+    }
+    autoOpenedStreamIdRef.current = cameraStream.stream_id;
+    if (autoOpenCameraEnabled && activeTab !== "cameras") {
+      setActiveTab("cameras");
+      pushToast(
+        "info",
+        "Phát hiện xe tại cổng — Đã mở tab Camera",
+        "Đang nhận luồng camera trực tiếp từ cổng vào/ra."
+      );
+    }
+  }, [cameraStream, autoOpenCameraEnabled, activeTab, pushToast]);
 
   useEffect(() => {
     setCameras((previous) =>
@@ -763,6 +785,15 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         <button
           type="button"
           className="button button-small"
+          onClick={() => setAutoOpenCameraEnabled((v) => !v)}
+          aria-pressed={autoOpenCameraEnabled}
+          title="Tự động chuyển sang tab Camera khi IR cổng phát hiện xe"
+        >
+          {autoOpenCameraEnabled ? "Tự mở Camera: Bật" : "Tự mở Camera: Tắt"}
+        </button>
+        <button
+          type="button"
+          className="button button-small"
           onClick={() => setSoundAlertEnabled((v) => !v)}
           aria-pressed={soundAlertEnabled}
         >
@@ -842,34 +873,36 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       </div>
     )}
 
-    <div className="summary-grid">
-      <SummaryStat
-        label="Ô có thể nhận xe"
-        value={isLoading || apiError ? "—" : `${availableCount}/4`}
-        detail="Theo trạng thái IR và quyền giữ ô"
-        onClick={() => setActiveTab("overview")}
-      />
-      <SummaryStat
-        label="Xe đang trong lượt gửi"
-        value={isLoading ? "—" : activeSessionsCount}
-        detail={wrongSlotSessions.length > 0 ? `${wrongSlotSessions.length} xe đỗ sai vị trí` : "Gồm lượt đang qua cổng"}
-        alert={wrongSlotSessions.length > 0}
-        onClick={() => setActiveTab("sessions")}
-      />
-      <SummaryStat
-        label="Đặt chỗ đang giữ"
-        value={isLoading ? "—" : activeBookingsCount}
-        detail="Đang giữ 60 phút hoặc đang đối soát"
-        onClick={() => setActiveTab("bookings")}
-      />
-      <SummaryStat
-        label="Cần kiểm tra"
-        value={isLoading ? "—" : pendingReviews.length}
-        detail="Cổng vào, cổng ra và vị trí đỗ"
-        alert={pendingReviews.length > 0}
-        onClick={() => setActiveTab("reviews")}
-      />
-    </div>
+    {activeTab !== "cameras" && (
+      <div className="summary-grid">
+        <SummaryStat
+          label="Ô có thể nhận xe"
+          value={isLoading || apiError ? "—" : `${availableCount}/4`}
+          detail="Theo trạng thái IR và quyền giữ ô"
+          onClick={() => setActiveTab("overview")}
+        />
+        <SummaryStat
+          label="Xe đang trong lượt gửi"
+          value={isLoading ? "—" : activeSessionsCount}
+          detail={wrongSlotSessions.length > 0 ? `${wrongSlotSessions.length} xe đỗ sai vị trí` : "Gồm lượt đang qua cổng"}
+          alert={wrongSlotSessions.length > 0}
+          onClick={() => setActiveTab("sessions")}
+        />
+        <SummaryStat
+          label="Đặt chỗ đang giữ"
+          value={isLoading ? "—" : activeBookingsCount}
+          detail="Đang giữ 60 phút hoặc đang đối soát"
+          onClick={() => setActiveTab("bookings")}
+        />
+        <SummaryStat
+          label="Cần kiểm tra"
+          value={isLoading ? "—" : pendingReviews.length}
+          detail="Cổng vào, cổng ra và vị trí đỗ"
+          alert={pendingReviews.length > 0}
+          onClick={() => setActiveTab("reviews")}
+        />
+      </div>
+    )}
 
     {/* Overview Tab: Floor Plan & Operational Health FIRST; Camera auto-expands when stream active */}
     {activeTab === "overview" && (

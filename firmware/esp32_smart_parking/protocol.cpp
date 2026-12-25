@@ -5,6 +5,7 @@
 #include "gate_state_machine.h"
 #include "display_controller.h"
 #include <WiFi.h>
+#include <esp_wifi.h>
 #include <WiFiUdp.h>
 #include <mbedtls/md.h>
 #include <lwip/inet.h>
@@ -249,7 +250,7 @@ bool captureAndUploadImageHttp(const char* eventId, const char* gateId, const ch
     if (highResolution && sensor) sensor->set_quality(sensor, CAMERA_AI_JPEG_QUALITY);
     if (highResolution && !sensor) return false;
     if (changeFrameSize && sensor->set_framesize(sensor, CAMERA_AI_FRAME_SIZE) != 0) return false;
-    // Discard one buffered frame, then obtain a frame captured after this request.
+    // Discard both PSRAM buffers (fb_count=2) so the next frame is guaranteed to use CAMERA_AI_FRAME_SIZE.
     for (int i = 0; i < 2; ++i) {
         camera_fb_t* stale = esp_camera_fb_get();
         if (stale) esp_camera_fb_return(stale);
@@ -273,8 +274,10 @@ bool captureAndUploadImageHttp(const char* eventId, const char* gateId, const ch
     int code = http.POST(fb->buf, fb->len);
     esp_camera_fb_return(fb); http.end();
     if (highResolution) { if (changeFrameSize) sensor->set_framesize(sensor, CAMERA_LIVE_FRAME_SIZE); sensor->set_quality(sensor, CAMERA_LIVE_JPEG_QUALITY); }
-    Serial.printf("[IMAGE] event=%s HTTP=%d capture_ms=%lu upload_ms=%lu bytes=%u\n",
-                  eventId, code, capturedMs, millis() - uploadStart, (unsigned)capturedBytes);
+    if (Serial) {
+        Serial.printf("[IMAGE] event=%s HTTP=%d capture_ms=%lu upload_ms=%lu bytes=%u\n",
+                      eventId, code, capturedMs, millis() - uploadStart, (unsigned)capturedBytes);
+    }
     return code >= 200 && code < 300;
 #else
     (void)eventId; (void)gateId; (void)roi; (void)frameId; (void)streamFrame;
@@ -347,13 +350,14 @@ static bool sendMjpegFrame(const char* frameId) {
     if (!fb) return false;
     lastFrameBytes = fb->len;
     const unsigned long sendStart = millis();
-    char part[192], chunkSize[24];
+    char part[192], headerBuf[224];
     int length = snprintf(part, sizeof(part), "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\nX-Frame-Id: %s\r\n\r\n",
                           (unsigned)fb->len, frameId);
-    int n = snprintf(chunkSize, sizeof(chunkSize), "%x\r\n", (unsigned)(length + fb->len + 2));
-    bool ok = length > 0 && length < (int)sizeof(part) &&
-        mjpegSocket.write((const uint8_t*)chunkSize, n) == (size_t)n &&
-        mjpegSocket.write((const uint8_t*)part, length) == (size_t)length &&
+    int headerLen = length > 0 && length < (int)sizeof(part)
+        ? snprintf(headerBuf, sizeof(headerBuf), "%x\r\n%s", (unsigned)(length + fb->len + 2), part)
+        : -1;
+    bool ok = headerLen > 0 && headerLen < (int)sizeof(headerBuf) &&
+        mjpegSocket.write((const uint8_t*)headerBuf, headerLen) == (size_t)headerLen &&
         mjpegSocket.write(fb->buf, fb->len) == fb->len && mjpegSocket.print("\r\n\r\n") == 4;
     lastFrameSendMs = millis() - sendStart;
     esp_camera_fb_return(fb);
@@ -477,7 +481,10 @@ static void networkTask(void*) {
         bool wifi = WiFi.isConnected();
         if (wifi && !wasConnected) {
             networkPhase = 3;
-            Serial.printf("[NET] Wi-Fi IP=%s\n", WiFi.localIP().toString().c_str());
+            WiFi.setSleep(false);
+            esp_wifi_set_ps(WIFI_PS_NONE);
+            WiFi.setTxPower(WIFI_POWER_15dBm);
+            Serial.printf("[NET] Wi-Fi IP=%s tx_power=%d\n", WiFi.localIP().toString().c_str(), (int)WiFi.getTxPower());
             resolveBackend();
             Serial.printf("[NET] backend=%s\n", backendHost.c_str());
         }
@@ -570,7 +577,7 @@ static void cameraTask(void*) {
 #endif
         }
 
-        if (!hasCapture && streamActive && millis() - streamSession.lastFrameMs >= CAMERA_STREAM_INTERVAL_MS) {
+        if (streamActive && millis() - streamSession.lastFrameMs >= CAMERA_STREAM_INTERVAL_MS) {
             streamSession.lastFrameMs = millis();
             char frameId[96];
             snprintf(frameId, sizeof(frameId), "live-%s-%s-%lu", streamSession.streamId,
@@ -589,7 +596,7 @@ void initNetworkAndProtocol() {
     captureQueue = xQueueCreate(2, sizeof(CaptureRequest));
     streamControlQueue = xQueueCreate(1, sizeof(StreamControl));
     if (!outboundQueue || !commandQueue || !captureQueue || !streamControlQueue ||
-        xTaskCreate(cameraTask, "pbl4-camera", 12288, nullptr, 1, nullptr) != pdPASS ||
+        xTaskCreatePinnedToCore(cameraTask, "pbl4-camera", 12288, nullptr, 1, nullptr, 1) != pdPASS ||
         xTaskCreatePinnedToCore(networkTask, "pbl4-network", 12288, nullptr, 2, nullptr, 0) != pdPASS) {
         Serial.println("[ERROR] Network worker allocation failed; gates remain locally controlled/closed.");
     }

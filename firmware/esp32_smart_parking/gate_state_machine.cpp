@@ -100,6 +100,7 @@ static void updateSingleGate(GateContext& g, unsigned long nowMs) {
             if (!irDetected && (nowMs - g.stateEnteredMs) > 1500UL) {
                 publishGateDetectedEvent(g.gateId, g.currentEventId, "VEHICLE_LEFT_BEFORE_DECISION", false);
                 g.currentEventId[0] = '\0';
+                strncpy(g.assignedSlotId, "--", sizeof(g.assignedSlotId));
                 g.state = GATE_STATE_IDLE;
                 g.stateEnteredMs = nowMs;
                 refreshDisplay();
@@ -156,6 +157,7 @@ static void updateSingleGate(GateContext& g, unsigned long nowMs) {
             } else if ((nowMs - g.stateEnteredMs) >= 600UL) {
                 // Hoàn tất chu trình đóng cổng
                 g.currentEventId[0] = '\0';
+                strncpy(g.assignedSlotId, "--", sizeof(g.assignedSlotId));
                 g.state = GATE_STATE_IDLE;
                 g.stateEnteredMs = nowMs;
                 refreshDisplay();
@@ -168,6 +170,7 @@ static void updateSingleGate(GateContext& g, unsigned long nowMs) {
             if (!irDetected && (nowMs - g.stateEnteredMs) > 3000UL) {
                 publishGateDetectedEvent(g.gateId, g.currentEventId, "VEHICLE_LEFT_BEFORE_DECISION", false);
                 g.currentEventId[0] = '\0';
+                strncpy(g.assignedSlotId, "--", sizeof(g.assignedSlotId));
                 g.state = GATE_STATE_IDLE;
                 g.stateEnteredMs = nowMs;
                 refreshDisplay();
