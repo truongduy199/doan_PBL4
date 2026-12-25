@@ -163,6 +163,11 @@ async def list_admin_logs(request: Request) -> Dict[str, Any]:
     require_admin_user(request)
     container = get_container(request)
     qp = request.query_params
-    limit = int(qp.get("limit", 50))
+    limit = min(200, max(1, int(qp.get("limit", 50))))
     session_id = qp.get("session_id") or None
-    return container.admin_query_service.list_audit_logs(limit=limit, session_id=session_id)
+    exclude_event_type = qp.get("exclude_event_type") or None
+    return container.admin_query_service.list_audit_logs(
+        limit=limit,
+        session_id=session_id,
+        exclude_event_type=exclude_event_type,
+    )

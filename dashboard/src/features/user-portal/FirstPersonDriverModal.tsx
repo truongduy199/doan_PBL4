@@ -40,6 +40,7 @@ export const FirstPersonDriverModal: React.FC<FirstPersonDriverModalProps> = ({
   const [progress, setProgress] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
   const [speedMultiplier, setSpeedMultiplier] = useState<1 | 1.5>(1);
+  const [showMobileRadar, setShowMobileRadar] = useState<boolean>(false);
   const lastFrameTimeRef = useRef<number | null>(null);
   const rafIdRef = useRef<number | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -160,13 +161,22 @@ export const FirstPersonDriverModal: React.FC<FirstPersonDriverModalProps> = ({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            className="bg-slate-800 hover:bg-rose-600 text-slate-200 hover:text-white px-3.5 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer border border-slate-700"
-          >
-            Đóng
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowMobileRadar((prev) => !prev)}
+              className="sm:hidden bg-slate-800 hover:bg-slate-700 text-sky-300 px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer border border-slate-700"
+            >
+              {showMobileRadar ? "Ẩn sa bàn" : "Sa bàn"}
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="bg-slate-800 hover:bg-rose-600 text-slate-200 hover:text-white px-3.5 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer border border-slate-700"
+            >
+              Đóng
+            </button>
+          </div>
         </div>
 
         {/* Windshield First-Person Cockpit Viewport */}
@@ -181,8 +191,8 @@ export const FirstPersonDriverModal: React.FC<FirstPersonDriverModalProps> = ({
             style={{ transform: "skewX(7deg) translateX(12px)" }}
           />
 
-          {/* Top Rearview Mirror */}
-          <div className="absolute top-2.5 left-1/2 -translate-x-1/2 z-30 flex flex-col items-center">
+          {/* Top Rearview Mirror (desktop only so mobile HUD has full width) */}
+          <div className="hidden md:flex absolute top-2.5 left-1/2 -translate-x-1/2 z-30 flex-col items-center">
             <div className="w-48 h-8 bg-slate-950/95 border-2 border-slate-700 rounded-b-2xl shadow-lg flex items-center justify-center gap-2 px-3">
               <span
                 className={`w-2 h-2 rounded-full ${
@@ -196,12 +206,18 @@ export const FirstPersonDriverModal: React.FC<FirstPersonDriverModalProps> = ({
           </div>
 
           {/* Top-Left HUD Navigation Turn-by-Turn Card */}
-          <div className="absolute top-4 left-5 sm:left-14 z-30 bg-slate-950/88 border border-sky-500/45 rounded-xl p-3 shadow-2xl max-w-[290px] backdrop-blur-md">
+          <div className="absolute top-2.5 left-2.5 right-2.5 sm:right-auto sm:top-4 sm:left-14 z-30 bg-slate-950/88 border border-sky-500/45 rounded-xl p-2.5 sm:p-3 shadow-2xl sm:max-w-[280px] backdrop-blur-md">
             <div className="flex items-start gap-2.5">
               <div
-                className={`w-10 h-10 rounded-xl flex items-center justify-center text-xl font-black flex-shrink-0 shadow ${
+                className={`w-10 h-10 rounded-xl flex items-center justify-center font-black flex-shrink-0 shadow ${
+                  pose.phaseIndex === 0 ? "text-[11px] tracking-wider" : "text-xl"
+                } ${
                   isCompleted
                     ? "bg-emerald-500 text-slate-950"
+                    : pose.phaseIndex === 0
+                    ? pose.barrierIsOpen
+                      ? "bg-emerald-500 text-slate-950"
+                      : "bg-amber-400 text-slate-950"
                     : pose.phaseIndex === 2
                     ? route.turnDirection === "LEFT"
                       ? "bg-sky-400 text-slate-950"
@@ -209,12 +225,12 @@ export const FirstPersonDriverModal: React.FC<FirstPersonDriverModalProps> = ({
                     : "bg-blue-600 text-white"
                 }`}
               >
-                {pose.phaseIndex === 0 && (pose.barrierIsOpen ? "🟢" : "🚧")}
-                {pose.phaseIndex === 1 && "⬆️"}
+                {pose.phaseIndex === 0 && (pose.barrierIsOpen ? "MỞ" : "CHỜ")}
+                {pose.phaseIndex === 1 && "↑"}
                 {pose.phaseIndex === 2 && (route.turnDirection === "LEFT" ? "↰" : "↱")}
                 {pose.phaseIndex === 3 && "P"}
               </div>
-              <div>
+              <div className="min-w-0">
                 <div className="text-[10px] font-extrabold uppercase tracking-wider text-sky-400">
                   {pose.phaseTitle}
                 </div>
@@ -232,7 +248,11 @@ export const FirstPersonDriverModal: React.FC<FirstPersonDriverModalProps> = ({
           </div>
 
           {/* Top-Right Live Animated 2D Floor-Plan Radar */}
-          <div className="absolute top-4 right-5 sm:right-14 z-30 bg-slate-950/92 border border-slate-700 rounded-xl p-2.5 shadow-2xl w-44 sm:w-48 backdrop-blur-md">
+          <div
+            className={`${
+              showMobileRadar ? "block top-28 right-2.5" : "hidden"
+            } sm:block absolute sm:top-4 sm:right-14 z-30 bg-slate-950/92 border border-slate-700 rounded-xl p-2.5 shadow-2xl w-44 sm:w-48 backdrop-blur-md`}
+          >
             <div className="text-[10px] font-bold text-slate-300 uppercase tracking-wider text-center mb-1 flex items-center justify-between px-1">
               <span>Mặt Bằng Sa Bàn</span>
               <span className="text-emerald-400 font-black">Ô {slotId}</span>
@@ -582,7 +602,7 @@ export const FirstPersonDriverModal: React.FC<FirstPersonDriverModalProps> = ({
             </div>
 
             {/* Center Steering Wheel rotating smoothly at 60fps */}
-            <div className="flex flex-col items-center -mb-10">
+            <div className="hidden sm:flex flex-col items-center -mb-10">
               <div
                 className="w-44 h-44 rounded-full border-[12px] border-slate-800 bg-slate-950/45 shadow-2xl flex items-center justify-center relative ring-2 ring-slate-700"
                 style={{ transform: `rotate(${pose.steeringAngleDeg}deg)` }}
@@ -617,7 +637,7 @@ export const FirstPersonDriverModal: React.FC<FirstPersonDriverModalProps> = ({
                   Tuyến Đánh Lái
                 </div>
                 <div className="text-xs font-extrabold text-amber-300">
-                  {route.turnDirection === "LEFT" ? "⬅ Rẽ Trái" : "➡ Rẽ Phải"} (
+                  {route.turnDirection === "LEFT" ? "← Rẽ trái" : "→ Rẽ phải"} (
                   {slotId})
                 </div>
               </div>

@@ -60,7 +60,7 @@ def build_spa_html() -> str:
         )
 
     router_prelude = """
-const { useState, useEffect, useCallback, useRef, createContext, useContext } = React;
+const { useState, useEffect, useCallback, useRef, useMemo, createContext, useContext } = React;
 
 const RouterContext = createContext({
   path: window.location.pathname || "/login",

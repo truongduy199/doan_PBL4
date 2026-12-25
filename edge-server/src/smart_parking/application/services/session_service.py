@@ -148,12 +148,17 @@ class AdminQueryService:
         self,
         limit: int = 50,
         session_id: Optional[str] = None,
+        exclude_event_type: Optional[str] = None,
         now_utc: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         now_dt = now_utc or utc_now()
 
         def _tx(tx) -> List[Dict[str, Any]]:
-            logs = tx.parking_logs.list_recent(limit=limit, session_id=session_id)
+            logs = tx.parking_logs.list_recent(
+                limit=limit,
+                session_id=session_id,
+                exclude_event_type=exclude_event_type,
+            )
             return [
                 {
                     "log_id": lg.log_id,

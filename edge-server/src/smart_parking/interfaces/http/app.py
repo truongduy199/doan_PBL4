@@ -44,6 +44,8 @@ def create_app(
         worker: Optional[BookingExpiryAndRetentionWorker] = None
         maintenance_task = None
         guidance_task = None
+        udp_transport = None
+        udp_protocol = None
         bridge = None
         mdns = None
         if enable_background_worker:
@@ -90,9 +92,18 @@ def create_app(
                         logging.getLogger(__name__).exception("Face guidance worker failed")
                     await asyncio.sleep(.5)
             guidance_task = asyncio.create_task(guide_camera_face())
+            from smart_parking.infrastructure.camera_udp import CameraUdpProtocol
+            udp_transport, udp_protocol = await asyncio.get_running_loop().create_datagram_endpoint(
+                lambda: CameraUdpProtocol(app_container.gate_workflow_service, app_container.settings.device_api_key),
+                local_addr=("0.0.0.0", app_container.settings.http_port + 1))
+            logging.getLogger(__name__).info("Camera UDP preview listening on port %s", app_container.settings.http_port + 1)
         try:
             yield
         finally:
+            if udp_transport:
+                udp_transport.close()
+            if udp_protocol:
+                await udp_protocol.close()
             if guidance_task:
                 guidance_task.cancel()
                 try:

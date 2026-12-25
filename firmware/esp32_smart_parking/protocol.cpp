@@ -5,6 +5,9 @@
 #include "gate_state_machine.h"
 #include "display_controller.h"
 #include <WiFi.h>
+#include <WiFiUdp.h>
+#include <mbedtls/md.h>
+#include <lwip/inet.h>
 #include <HTTPClient.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
@@ -19,7 +22,7 @@
 #endif
 
 // The loop task owns sensors, gates, actuators and OLED. Only networkTask owns
-// WiFi/MQTT/HTTP/camera. Queues pass immutable copies across the task boundary.
+// WiFi/MQTT. cameraTask exclusively owns HTTP/camera/MJPEG; queues pass immutable copies.
 static char bootId[32] = "boot-0";
 static uint32_t sequenceCounter = 0;
 static unsigned long lastSnapshotMs = 0, lastHeartbeatMs = 0;
@@ -36,7 +39,7 @@ struct GateCommand {
     int available;
 };
 struct CaptureRequest { char eventId[40], gateId[8], roi[24], frameId[96]; uint64_t expiresAt; };
-static QueueHandle_t outboundQueue, commandQueue, captureQueue;
+static QueueHandle_t outboundQueue, commandQueue, captureQueue, streamControlQueue;
 static WiFiClient mqttSocket;
 static WiFiClient mjpegSocket;
 static PubSubClient mqttClient(mqttSocket);
@@ -44,6 +47,18 @@ static String backendHost;
 static uint64_t epochBaseMs = 0;
 static int64_t clockSyncUs = 0;
 static unsigned long lastClockAttempt = 0;
+static portMUX_TYPE sharedStateMux = portMUX_INITIALIZER_UNLOCKED;
+static char mediaBackendHost[64] = {};
+static volatile uint32_t lastFrameGrabMs = 0, lastFrameSendMs = 0, lastFrameBytes = 0;
+static volatile uint32_t streamFailures = 0, mqttMaxLoopGapMs = 0;
+static volatile int networkRssi = -127;
+static String cameraHost() {
+    char value[64];
+    portENTER_CRITICAL(&sharedStateMux);
+    memcpy(value, mediaBackendHost, sizeof(value));
+    portEXIT_CRITICAL(&sharedStateMux);
+    return String(value);
+}
 struct PendingEvent { bool used; Outbound message; uint32_t sequence; unsigned long lastSent; };
 static PendingEvent pendingEvents[16] = {};
 struct StreamSession {
@@ -53,6 +68,7 @@ struct StreamSession {
     uint32_t sequence;
     uint8_t failures;
 };
+struct StreamControl { bool start; StreamSession session; };
 static StreamSession streamSession = {};
 static volatile bool streamActive = false;
 static volatile uint32_t streamFramesSent = 0;
@@ -61,12 +77,19 @@ void printNetworkDiagnostics() {
     Serial.printf("[STATUS] uptime=%lu phase=%u wifi=%d mqtt=%d camera=%d drops=%lu\n",
                   millis(), networkPhase, networkWifiStatus, networkMqttConnected,
                   cameraInitialized, (unsigned long)queueDrops);
+    Serial.printf("[MEDIA] grab_ms=%lu send_ms=%lu bytes=%lu sent=%lu failed=%lu mqtt_gap_max_ms=%lu\n",
+                  (unsigned long)lastFrameGrabMs, (unsigned long)lastFrameSendMs, (unsigned long)lastFrameBytes,
+                  (unsigned long)streamFramesSent, (unsigned long)streamFailures, (unsigned long)mqttMaxLoopGapMs);
 }
 
 const char* getBootId() { return bootId; }
 uint32_t nextSequenceNumber() { return ++sequenceCounter; }
 static uint64_t serverNowMs() {
-    return epochBaseMs ? epochBaseMs + (esp_timer_get_time() - clockSyncUs) / 1000ULL : 0;
+    portENTER_CRITICAL(&sharedStateMux);
+    const uint64_t base = epochBaseMs;
+    const int64_t sync = clockSyncUs;
+    portEXIT_CRITICAL(&sharedStateMux);
+    return base ? base + (esp_timer_get_time() - sync) / 1000ULL : 0;
 }
 static void queueJson(const char* topic, JsonDocument& doc, bool reliable = false) {
     Outbound item = {};
@@ -129,9 +152,19 @@ void publishDeviceHeartbeat() {
     doc["online"] = true; doc["camera_ready"] = cameraInitialized;
     doc["queue_drops"] = (uint32_t)queueDrops;
     doc["stream_supported"] = true;
+#if BOARD_ROLE == BOARD_ROLE_PLATE_CTRL && CAMERA_UDP_PREVIEW
+    doc["stream_transport"] = "udp-jpeg";
+#else
     doc["stream_transport"] = "mjpeg";
+#endif
     doc["streaming"] = streamActive;
     doc["stream_frames_sent"] = (uint32_t)streamFramesSent;
+    doc["frame_grab_ms"] = (uint32_t)lastFrameGrabMs;
+    doc["frame_send_ms"] = (uint32_t)lastFrameSendMs;
+    doc["frame_bytes"] = (uint32_t)lastFrameBytes;
+    doc["stream_failures"] = (uint32_t)streamFailures;
+    doc["mqtt_max_loop_gap_ms"] = (uint32_t)mqttMaxLoopGapMs;
+    doc["wifi_rssi_dbm"] = (int)networkRssi;
 #if BOARD_ROLE == BOARD_ROLE_PLATE_CTRL
     const GateContext& in = getGateContext(GATE_IDX_IN);
     const GateContext& out = getGateContext(GATE_IDX_OUT);
@@ -149,15 +182,17 @@ void publishDeviceHeartbeat() {
 static bool syncClock() {
     WiFiClient socket; HTTPClient http;
     http.setConnectTimeout(1200); http.setTimeout(1200);
-    http.begin(socket, String("http://") + backendHost + ":" + BACKEND_HTTP_PORT + "/api/device/time");
+    http.begin(socket, String("http://") + cameraHost() + ":" + BACKEND_HTTP_PORT + "/api/device/time");
     http.addHeader("X-Device-Key", DEVICE_API_KEY);
     int64_t started = esp_timer_get_time();
     int code = http.GET();
     JsonDocument doc;
     bool ok = code == 200 && !deserializeJson(doc, http.getString()) && doc["epoch_ms"].is<uint64_t>();
     if (ok && esp_timer_get_time() - started < 2000000) {
+        portENTER_CRITICAL(&sharedStateMux);
         epochBaseMs = doc["epoch_ms"].as<uint64_t>();
         clockSyncUs = esp_timer_get_time();
+        portEXIT_CRITICAL(&sharedStateMux);
     } else { ok = false; }
     http.end(); return ok;
 }
@@ -199,6 +234,7 @@ static void initCameraDriver() {
     if (cameraInitialized && psramFound()) {
         sensor_t* sensor = esp_camera_sensor_get();
         cameraInitialized = sensor && sensor->set_framesize(sensor, CAMERA_LIVE_FRAME_SIZE) == 0;
+        if (cameraInitialized) sensor->set_quality(sensor, CAMERA_LIVE_JPEG_QUALITY);
     }
     Serial.printf("[CAM] ready=%d PSRAM=%d\n", cameraInitialized, psramFound());
 #endif
@@ -206,9 +242,13 @@ static void initCameraDriver() {
 bool captureAndUploadImageHttp(const char* eventId, const char* gateId, const char* roi, const char* frameId, bool streamFrame) {
 #if ENABLE_OV5640_CAMERA
     if (!cameraInitialized || !WiFi.isConnected()) return false;
+    const unsigned long captureStart = millis();
     sensor_t* sensor = esp_camera_sensor_get();
     const bool highResolution = !streamFrame && psramFound();
-    if (highResolution && (!sensor || sensor->set_framesize(sensor, CAMERA_AI_FRAME_SIZE) != 0)) return false;
+    const bool changeFrameSize = highResolution && sensor && sensor->status.framesize != CAMERA_AI_FRAME_SIZE;
+    if (highResolution && sensor) sensor->set_quality(sensor, CAMERA_AI_JPEG_QUALITY);
+    if (highResolution && !sensor) return false;
+    if (changeFrameSize && sensor->set_framesize(sensor, CAMERA_AI_FRAME_SIZE) != 0) return false;
     // Discard one buffered frame, then obtain a frame captured after this request.
     for (int i = 0; i < 2; ++i) {
         camera_fb_t* stale = esp_camera_fb_get();
@@ -216,60 +256,97 @@ bool captureAndUploadImageHttp(const char* eventId, const char* gateId, const ch
     }
     camera_fb_t* fb = esp_camera_fb_get();
     if (!fb) {
-        if (highResolution) sensor->set_framesize(sensor, CAMERA_LIVE_FRAME_SIZE);
+        if (highResolution) { if (changeFrameSize) sensor->set_framesize(sensor, CAMERA_LIVE_FRAME_SIZE); sensor->set_quality(sensor, CAMERA_LIVE_JPEG_QUALITY); }
         return false;
     }
     WiFiClient socket; HTTPClient http;
     http.setConnectTimeout(streamFrame ? 500 : 1000); http.setTimeout(streamFrame ? 800 : 3000);
-    http.begin(socket, String("http://") + backendHost + ":" + BACKEND_HTTP_PORT +
+    http.begin(socket, String("http://") + cameraHost() + ":" + BACKEND_HTTP_PORT +
                (streamFrame ? "/api/device/stream" : BACKEND_IMAGE_PATH));
     http.addHeader("Content-Type", "image/jpeg"); http.addHeader("X-Device-Key", DEVICE_API_KEY);
     http.addHeader("X-Device-Id", DEVICE_ID); http.addHeader("X-Camera-Id", CAMERA_ID);
     http.addHeader("X-Event-Id", eventId); http.addHeader("X-Gate-Id", gateId);
     http.addHeader("X-ROI", roi); http.addHeader("X-Frame-Id", frameId);
+    const unsigned long capturedMs = millis() - captureStart;
+    const size_t capturedBytes = fb->len;
+    const unsigned long uploadStart = millis();
     int code = http.POST(fb->buf, fb->len);
     esp_camera_fb_return(fb); http.end();
-    if (highResolution) sensor->set_framesize(sensor, CAMERA_LIVE_FRAME_SIZE);
-    Serial.printf("[IMAGE] event=%s HTTP=%d\n", eventId, code);
+    if (highResolution) { if (changeFrameSize) sensor->set_framesize(sensor, CAMERA_LIVE_FRAME_SIZE); sensor->set_quality(sensor, CAMERA_LIVE_JPEG_QUALITY); }
+    Serial.printf("[IMAGE] event=%s HTTP=%d capture_ms=%lu upload_ms=%lu bytes=%u\n",
+                  eventId, code, capturedMs, millis() - uploadStart, (unsigned)capturedBytes);
     return code >= 200 && code < 300;
 #else
     (void)eventId; (void)gateId; (void)roi; (void)frameId; (void)streamFrame;
     return false;
 #endif
 }
-static bool writeMjpegChunk(const uint8_t* data, size_t size) {
-    char chunkSize[24];
-    int n = snprintf(chunkSize, sizeof(chunkSize), "%x\r\n", (unsigned)size);
-    return mjpegSocket.write((const uint8_t*)chunkSize, n) == (size_t)n &&
-           mjpegSocket.write(data, size) == size && mjpegSocket.print("\r\n") == 2;
-}
-static void closeMjpeg() {
-    if (mjpegSocket.connected()) {
-        const char* ending = "--frame--\r\n";
-        writeMjpegChunk((const uint8_t*)ending, strlen(ending));
-        mjpegSocket.print("0\r\n\r\n");
+static void closeMjpeg() { mjpegSocket.stop(); }
+#if BOARD_ROLE == BOARD_ROLE_PLATE_CTRL && ENABLE_OV5640_CAMERA && CAMERA_UDP_PREVIEW
+static WiFiUDP previewUdp;
+static bool sendUdpFrame() {
+    const unsigned long grabStart = millis();
+    camera_fb_t* fb = esp_camera_fb_get();
+    lastFrameGrabMs = millis() - grabStart;
+    if (!fb) return false;
+    lastFrameBytes = fb->len;
+    if (fb->len < 64 || fb->len > 128000) { esp_camera_fb_return(fb); return false; }
+    const unsigned long sendStart = millis();
+    const String host = cameraHost();
+    IPAddress address;
+    if (!address.fromString(host)) { esp_camera_fb_return(fb); return false; }
+    const uint16_t count = (fb->len + 999) / 1000;
+    uint8_t packet[36 + 1000 + 32];
+    memcpy(packet, "SPJ1", 4);
+    memcpy(packet + 4, streamSession.streamId, 20);
+    uint32_t field32 = htonl(streamSession.sequence); memcpy(packet + 24, &field32, 4);
+    uint16_t field16 = htons(count); memcpy(packet + 30, &field16, 2);
+    field32 = htonl(fb->len); memcpy(packet + 32, &field32, 4);
+    const mbedtls_md_info_t* sha = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    bool ok = sha != nullptr;
+    for (uint16_t index = 0; ok && index < count; ++index) {
+        const size_t offset = index * 1000;
+        const size_t length = fb->len - offset < 1000 ? fb->len - offset : 1000;
+        field16 = htons(index); memcpy(packet + 28, &field16, 2);
+        memcpy(packet + 36, fb->buf + offset, length);
+        ok = mbedtls_md_hmac(sha, (const unsigned char*)DEVICE_API_KEY, strlen(DEVICE_API_KEY),
+                            packet, 36 + length, packet + 36 + length) == 0;
+        ok = ok && previewUdp.beginPacket(address, BACKEND_HTTP_PORT + 1) == 1 &&
+             previewUdp.write(packet, 36 + length + 32) == 36 + length + 32 && previewUdp.endPacket() == 1;
+        vTaskDelay(pdMS_TO_TICKS(1));
     }
-    mjpegSocket.stop();
+    lastFrameSendMs = millis() - sendStart;
+    esp_camera_fb_return(fb);
+    if (!ok) previewUdp.stop();
+    return ok;
 }
+#endif
 static bool sendMjpegFrame(const char* frameId) {
 #if ENABLE_OV5640_CAMERA
     if (!cameraInitialized || !WiFi.isConnected()) return false;
+#if BOARD_ROLE == BOARD_ROLE_PLATE_CTRL && CAMERA_UDP_PREVIEW
+    return sendUdpFrame();
+#endif
     // An early response means the server rejected/closed this upload.
     if (mjpegSocket.available()) mjpegSocket.stop();
     if (!mjpegSocket.connected()) {
         mjpegSocket.stop();
-        if (!mjpegSocket.connect(backendHost.c_str(), BACKEND_HTTP_PORT, 700)) return false;
+        if (!mjpegSocket.connect(cameraHost().c_str(), BACKEND_HTTP_PORT, 700)) return false;
         mjpegSocket.setNoDelay(true);
         mjpegSocket.setTimeout(1);
-        String headers = String("POST /api/device/mjpeg HTTP/1.1\r\nHost: ") + backendHost + ":" + BACKEND_HTTP_PORT +
+        String headers = String("POST /api/device/mjpeg HTTP/1.1\r\nHost: ") + cameraHost() + ":" + BACKEND_HTTP_PORT +
             "\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nX-Device-Key: " + DEVICE_API_KEY +
             "\r\nX-Device-Id: " + DEVICE_ID + "\r\nX-Camera-Id: " + CAMERA_ID +
             "\r\nX-Event-Id: " + streamSession.eventId + "\r\nX-Stream-Id: " + streamSession.streamId +
             "\r\nX-Gate-Id: " + streamSession.gateId + "\r\nX-ROI: " + streamSession.roi + "\r\n\r\n";
         if (mjpegSocket.print(headers) != headers.length()) { mjpegSocket.stop(); return false; }
     }
+    const unsigned long grabStart = millis();
     camera_fb_t* fb = esp_camera_fb_get();
+    lastFrameGrabMs = millis() - grabStart;
     if (!fb) return false;
+    lastFrameBytes = fb->len;
+    const unsigned long sendStart = millis();
     char part[192], chunkSize[24];
     int length = snprintf(part, sizeof(part), "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\nX-Frame-Id: %s\r\n\r\n",
                           (unsigned)fb->len, frameId);
@@ -278,6 +355,7 @@ static bool sendMjpegFrame(const char* frameId) {
         mjpegSocket.write((const uint8_t*)chunkSize, n) == (size_t)n &&
         mjpegSocket.write((const uint8_t*)part, length) == (size_t)length &&
         mjpegSocket.write(fb->buf, fb->len) == fb->len && mjpegSocket.print("\r\n\r\n") == 4;
+    lastFrameSendMs = millis() - sendStart;
     esp_camera_fb_return(fb);
     if (!ok) mjpegSocket.stop();
     return ok;
@@ -297,11 +375,11 @@ static void mqttCallback(char* topic, byte* payload, unsigned int length) {
         const char* action = doc["action"] | "";
         const char* streamId = doc["stream_id"] | "";
         const char* eventId = doc["event_id"] | "";
+        StreamControl control = {};
         if (strcmp(action, "STOP") == 0) {
-            if (strcmp(streamSession.streamId, streamId) == 0 && strcmp(streamSession.eventId, eventId) == 0) {
-                streamActive = false;
-                closeMjpeg();
-            }
+            strlcpy(control.session.streamId, streamId, sizeof(control.session.streamId));
+            strlcpy(control.session.eventId, eventId, sizeof(control.session.eventId));
+            xQueueOverwrite(streamControlQueue, &control);
             return;
         }
         // HTTP clock sync can lag the server by its round-trip time. Allow that
@@ -313,17 +391,15 @@ static void mqttCallback(char* topic, byte* payload, unsigned int length) {
         const char* roi = doc["roi"] | "";
         if ((strcmp(gate, "IN") && strcmp(gate, "OUT")) ||
             (strcmp(roi, "ROI_IN") && strcmp(roi, "ROI_OUT"))) return;
-        bool same = strcmp(streamSession.streamId, streamId) == 0 && strcmp(streamSession.eventId, eventId) == 0;
-        if (!same) { closeMjpeg(); streamSession = {}; }
-        strlcpy(streamSession.streamId, streamId, sizeof(streamSession.streamId));
-        strlcpy(streamSession.eventId, eventId, sizeof(streamSession.eventId));
-        strlcpy(streamSession.gateId, gate, sizeof(streamSession.gateId));
-        strlcpy(streamSession.roi, roi, sizeof(streamSession.roi));
-        streamSession.expiresAt = doc["expires_at_ms"].as<uint64_t>();
+        control.start = true;
+        strlcpy(control.session.streamId, streamId, sizeof(control.session.streamId));
+        strlcpy(control.session.eventId, eventId, sizeof(control.session.eventId));
+        strlcpy(control.session.gateId, gate, sizeof(control.session.gateId));
+        strlcpy(control.session.roi, roi, sizeof(control.session.roi));
+        control.session.expiresAt = doc["expires_at_ms"].as<uint64_t>();
         const uint64_t localLimit = serverNowMs() + CAMERA_STREAM_MAX_DURATION_MS;
-        if (streamSession.expiresAt > localLimit) streamSession.expiresAt = localLimit;
-        streamSession.failures = 0;
-        streamActive = true;
+        if (control.session.expiresAt > localLimit) control.session.expiresAt = localLimit;
+        xQueueOverwrite(streamControlQueue, &control);
         return;
     }
     String ackTopic = String("parking/devices/") + DEVICE_ID + "/event_ack";
@@ -383,14 +459,16 @@ static void resolveBackend() {
     prefs.putString("backend_host", backendHost);
     prefs.end();
     mqttClient.setServer(backendHost.c_str(), MQTT_BROKER_PORT);
-    syncClock();
+    portENTER_CRITICAL(&sharedStateMux);
+    strlcpy(mediaBackendHost, backendHost.c_str(), sizeof(mediaBackendHost));
+    portEXIT_CRITICAL(&sharedStateMux);
 }
 static void networkTask(void*) {
     networkPhase = 1;
-    Serial.println("[NET] camera init"); initCameraDriver();
+    Serial.println("[NET] starting MQTT worker");
     networkPhase = 2;
     Serial.println("[NET] Wi-Fi begin");
-    WiFi.mode(WIFI_STA); WiFi.setAutoReconnect(true); WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    WiFi.mode(WIFI_STA); WiFi.setSleep(false); WiFi.setAutoReconnect(true); WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
     mqttClient.setCallback(mqttCallback); mqttClient.setBufferSize(2048); mqttClient.setSocketTimeout(1);
     bool wasConnected = false;
     unsigned long lastRetry = 0;
@@ -423,17 +501,22 @@ static void networkTask(void*) {
                 }
             }
         }
-        if (wifi && now - lastClockAttempt >= 30000) { lastClockAttempt = now; syncClock(); }
-        if (mqttClient.connected()) mqttClient.loop();
+        static unsigned long lastMqttLoop = 0;
+        if (mqttClient.connected()) {
+            if (lastMqttLoop && now - lastMqttLoop > mqttMaxLoopGapMs) mqttMaxLoopGapMs = now - lastMqttLoop;
+            lastMqttLoop = now;
+            mqttClient.loop();
+        } else lastMqttLoop = 0;
         networkMqttConnected = mqttClient.connected();
         static unsigned long lastNetworkLogMs = 0;
-        if (Serial && now - lastNetworkLogMs >= 10000UL) {
+        if (now - lastNetworkLogMs >= 10000UL) {
             lastNetworkLogMs = now;
-            Serial.printf("[NET] host=%s ip=%s mqtt_state=%d\n", backendHost.c_str(),
-                          WiFi.localIP().toString().c_str(), mqttClient.state());
+            networkRssi = WiFi.RSSI();
+            if (Serial) Serial.printf("[NET] host=%s ip=%s mqtt_state=%d rssi_dbm=%d free_heap=%u\n", backendHost.c_str(),
+                          WiFi.localIP().toString().c_str(), mqttClient.state(), (int)networkRssi, ESP.getFreeHeap());
         }
         Outbound item;
-        if (mqttClient.connected() && xQueueReceive(outboundQueue, &item, 0) == pdTRUE) {
+        if (mqttClient.connected() && serverNowMs() && xQueueReceive(outboundQueue, &item, 0) == pdTRUE) {
             if (item.reliable) {
                 bool stored = false;
                 for (auto& pending : pendingEvents) if (!pending.used) {
@@ -446,16 +529,47 @@ static void networkTask(void*) {
                 if (!stored) ++queueDrops;
             } else mqttClient.publish(item.topic, item.json, false);
         }
-        for (auto& pending : pendingEvents) if (pending.used && mqttClient.connected() && now - pending.lastSent >= 2000) {
+        for (auto& pending : pendingEvents) if (pending.used && mqttClient.connected() && serverNowMs() && now - pending.lastSent >= 2000) {
             mqttClient.publish(pending.message.topic, pending.message.json, false); pending.lastSent = now;
+        }
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+}
+static void cameraTask(void*) {
+    Serial.println("[CAM] starting independent camera worker");
+    initCameraDriver();
+    for (;;) {
+        const unsigned long now = millis();
+        if (WiFi.isConnected() && cameraHost().length() && (!lastClockAttempt || now - lastClockAttempt >= (serverNowMs() ? 30000UL : 3000UL))) {
+            lastClockAttempt = now;
+            syncClock();
+        }
+        StreamControl control;
+        if (xQueueReceive(streamControlQueue, &control, 0) == pdTRUE) {
+            const bool same = strcmp(streamSession.streamId, control.session.streamId) == 0 &&
+                              strcmp(streamSession.eventId, control.session.eventId) == 0;
+            if (!control.start) {
+                if (same) { streamActive = false; closeMjpeg(); }
+            } else {
+                if (!same) { closeMjpeg(); streamSession = control.session; }
+                else streamSession.expiresAt = control.session.expiresAt;
+                streamSession.failures = 0;
+                streamActive = true;
+            }
         }
         CaptureRequest req;
         bool hasCapture = xQueueReceive(captureQueue, &req, 0) == pdTRUE;
         if (hasCapture && serverNowMs() < req.expiresAt)
             captureAndUploadImageHttp(req.eventId, req.gateId, req.roi, req.frameId);
-        if (streamActive && (!wifi || !mqttClient.connected() || serverNowMs() >= streamSession.expiresAt))
+        if (streamActive && (!WiFi.isConnected() || !networkMqttConnected || serverNowMs() >= streamSession.expiresAt))
             streamActive = false;
-        if (!streamActive && mjpegSocket.connected()) closeMjpeg();
+        if (!streamActive) {
+            if (mjpegSocket.connected()) closeMjpeg();
+#if BOARD_ROLE == BOARD_ROLE_PLATE_CTRL && ENABLE_OV5640_CAMERA && CAMERA_UDP_PREVIEW
+            previewUdp.stop();
+#endif
+        }
+
         if (!hasCapture && streamActive && millis() - streamSession.lastFrameMs >= CAMERA_STREAM_INTERVAL_MS) {
             streamSession.lastFrameMs = millis();
             char frameId[96];
@@ -463,7 +577,7 @@ static void networkTask(void*) {
                      BOARD_ROLE == BOARD_ROLE_PLATE_CTRL ? "plate" : "face", (unsigned long)++streamSession.sequence);
             bool ok = sendMjpegFrame(frameId);
             if (ok) { ++streamFramesSent; streamSession.failures = 0; }
-            else if (++streamSession.failures >= 3) streamActive = false;
+            else { ++streamFailures; if (streamSession.failures < 255) ++streamSession.failures; streamSession.lastFrameMs = millis(); }
         }
         vTaskDelay(pdMS_TO_TICKS(2));
     }
@@ -473,8 +587,10 @@ void initNetworkAndProtocol() {
     outboundQueue = xQueueCreate(32, sizeof(Outbound));
     commandQueue = xQueueCreate(8, sizeof(GateCommand));
     captureQueue = xQueueCreate(2, sizeof(CaptureRequest));
-    if (!outboundQueue || !commandQueue || !captureQueue ||
-        xTaskCreate(networkTask, "pbl4-network", 12288, nullptr, 1, nullptr) != pdPASS) {
+    streamControlQueue = xQueueCreate(1, sizeof(StreamControl));
+    if (!outboundQueue || !commandQueue || !captureQueue || !streamControlQueue ||
+        xTaskCreate(cameraTask, "pbl4-camera", 12288, nullptr, 1, nullptr) != pdPASS ||
+        xTaskCreatePinnedToCore(networkTask, "pbl4-network", 12288, nullptr, 2, nullptr, 0) != pdPASS) {
         Serial.println("[ERROR] Network worker allocation failed; gates remain locally controlled/closed.");
     }
 }

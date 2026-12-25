@@ -194,6 +194,15 @@ class GateWorkflowService:
             self._camera_images[camera_id]["frame_sequence"] = sequence
             return {"accepted": True, "stream": True, "camera_id": camera_id, "sequence": sequence}
 
+    def stream_udp_metadata(self, stream_id: str) -> Optional[Dict[str, str]]:
+        """Internal UDP admission; HMAC is checked before this lookup."""
+        with self._lock:
+            session = self._camera_stream
+            if not session or session["stream_id"] != stream_id or session["expires_at"] <= utc_now():
+                return None
+            return {"event_id": session["event_id"], "camera_id": "cam_plate",
+                    "device_id": self.settings.controller_device_id, "gate_id": session["gate_id"], "roi": session["roi"]}
+
     def update_face_guidance(self, now_utc: Optional[datetime] = None) -> None:
         """Best-effort, bounded UI feedback; gate inference has priority."""
         now = now_utc or utc_now()

@@ -303,19 +303,27 @@ class ParkingLogRepository:
             ),
         )
 
-    def list_recent(self, limit: int = 50, session_id: Optional[str] = None) -> List[ParkingLog]:
+    def list_recent(
+        self,
+        limit: int = 50,
+        session_id: Optional[str] = None,
+        exclude_event_type: Optional[str] = None,
+    ) -> List[ParkingLog]:
+        clauses: List[str] = []
+        params: List[Any] = []
         if session_id:
-            self._cursor.execute(
-                "SELECT log_id, event_id, session_id, actor_user_id, event_type, reason_code, details, created_at "
-                "FROM parking_logs WHERE session_id = %s ORDER BY created_at DESC LIMIT %s",
-                (session_id, int(limit)),
-            )
-        else:
-            self._cursor.execute(
-                "SELECT log_id, event_id, session_id, actor_user_id, event_type, reason_code, details, created_at "
-                "FROM parking_logs ORDER BY created_at DESC LIMIT %s",
-                (int(limit),),
-            )
+            clauses.append("session_id = %s")
+            params.append(session_id)
+        if exclude_event_type:
+            clauses.append("event_type <> %s")
+            params.append(exclude_event_type)
+        where_sql = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        params.append(int(limit))
+        self._cursor.execute(
+            "SELECT log_id, event_id, session_id, actor_user_id, event_type, reason_code, details, created_at "
+            f"FROM parking_logs {where_sql}ORDER BY created_at DESC LIMIT %s",
+            tuple(params),
+        )
         return [_row_to_parking_log(r) for r in self._cursor.fetchall()]
 
 

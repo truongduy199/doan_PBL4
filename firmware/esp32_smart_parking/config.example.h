@@ -94,6 +94,10 @@
 // Allocate buffers for stills first; live MJPEG remains VGA for smooth streaming.
 #define CAMERA_AI_FRAME_SIZE           FRAMESIZE_UXGA
 #define CAMERA_LIVE_FRAME_SIZE         FRAMESIZE_VGA
+// Preview packets may be dropped; AI stills always use authenticated HTTP.
+#define CAMERA_UDP_PREVIEW             1
+#define CAMERA_LIVE_JPEG_QUALITY       24
+#define CAMERA_AI_JPEG_QUALITY         12
 
 // Private overrides (never commit this file). Board role may also be set with -D BOARD_ROLE=2.
 #if __has_include("config.local.h")
